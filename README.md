@@ -21,3 +21,4 @@ git clone https://github.com/BreadOnPenguins/st
 cd st
 sudo make install
 ```
+# st
