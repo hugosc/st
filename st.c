@@ -1832,6 +1832,20 @@ csihandle(void)
 		DEFAULT(csiescseq.arg[0], 1);
 		tscrolldown(term.top, csiescseq.arg[0]);
 		break;
+	case 't': /* XTWINOPS -- window operations */
+		if (!allowwindowops)
+			break;
+		switch (csiescseq.arg[0]) {
+		case 14: /* Report window size in pixels */
+			xreportwinsize();
+			break;
+		case 18: /* Report text area size in characters */
+			len = snprintf(buf, sizeof(buf), "\033[8;%d;%dt",
+			               term.row, term.col);
+			ttywrite(buf, len, 0);
+			break;
+		}
+		break;
 	case 'L': /* IL -- Insert <n> blank lines */
 		DEFAULT(csiescseq.arg[0], 1);
 		tinsertblankline(csiescseq.arg[0]);

@@ -62,6 +62,7 @@ static void zoomabs(const Arg *);
 static void zoomreset(const Arg *);
 static void ttysend(const Arg *);
 static void chgalpha(const Arg *);
+static void applywindowopacity(void);
 void kscrollup(const Arg *);
 void kscrolldown(const Arg *);
 
@@ -532,9 +533,12 @@ selnotify(XEvent *e)
 	ulong nitems, ofs, rem;
 	int format;
 	uchar *data, *last, *repl;
-	Atom type, incratom, property = None;
+	Atom type, incratom, utf8, text, compound, property = None;
 
 	incratom = XInternAtom(xw.dpy, "INCR", 0);
+	utf8 = XInternAtom(xw.dpy, "UTF8_STRING", 0);
+	text = XInternAtom(xw.dpy, "TEXT", 0);
+	compound = XInternAtom(xw.dpy, "COMPOUND_TEXT", 0);
 
 	ofs = 0;
 	if (e->type == SelectionNotify)
@@ -545,8 +549,8 @@ selnotify(XEvent *e)
 	if (property == None)
 		return;
 
-	do {
-		if (XGetWindowProperty(xw.dpy, xw.win, property, ofs,
+		do {
+			if (XGetWindowProperty(xw.dpy, xw.win, property, ofs,
 					BUFSIZ/4, False, AnyPropertyType,
 					&type, &format, &nitems, &rem,
 					&data)) {
@@ -566,7 +570,7 @@ selnotify(XEvent *e)
 					&xw.attrs);
 		}
 
-		if (type == incratom) {
+			if (type == incratom) {
 			/*
 			 * Activate the PropertyNotify events so we receive
 			 * when the selection owner does send us the next
@@ -580,11 +584,24 @@ selnotify(XEvent *e)
 			 * Deleting the property is the transfer start signal.
 			 */
 			XDeleteProperty(xw.dpy, xw.win, (int)property);
-			continue;
-		}
+				continue;
+			}
 
-		/*
-		 * As seen in getsel:
+			if (type != utf8 && type != XA_STRING && type != text &&
+			    type != compound) {
+				XFree(data);
+				XDeleteProperty(xw.dpy, xw.win, (int)property);
+				return;
+			}
+
+			if (format != 8) {
+				XFree(data);
+				XDeleteProperty(xw.dpy, xw.win, (int)property);
+				return;
+			}
+
+			/*
+			 * As seen in getsel:
 		 * Line endings are inconsistent in the terminal and GUI world
 		 * copy and pasting. When receiving some selection data,
 		 * replace all '\n' with '\r'.
@@ -760,8 +777,7 @@ xresize(int col, int row)
 	win.th = row * win.ch;
 
 	XFreePixmap(xw.dpy, xw.buf);
-	xw.buf = XCreatePixmap(xw.dpy, xw.win, win.w, win.h,
-			xw.depth);
+	xw.buf = XCreatePixmap(xw.dpy, xw.win, win.w, win.h, xw.depth);
 	XftDrawChange(xw.draw, xw.buf);
 	xclear(0, 0, win.w, win.h);
 
@@ -825,9 +841,10 @@ xloadcols(void)
 	/* set alpha value of bg color */
 	if (opt_alpha)
 		alpha = strtof(opt_alpha, NULL);
-   	dc.bg_alpha = (unsigned short)(0xFFFF * alpha);
-	dc.col[defaultbg].pixel &= 0x00FFFFFF;
-	dc.col[defaultbg].pixel |= (unsigned char)(0xff * alpha) << 24;
+	dc.bg_alpha = (unsigned short)(0xFFFF * alpha);
+	dc.col[defaultbg].color.alpha = dc.bg_alpha;
+	dc.col[defaultbg].pixel &= 0x00FFFFFFUL;
+	dc.col[defaultbg].pixel |= (unsigned long)((unsigned char)(0xff * alpha)) << 24;
 	loaded = 1;
 }
 
@@ -857,6 +874,12 @@ xsetcolorname(int x, const char *name)
 
 	XftColorFree(xw.dpy, xw.vis, xw.cmap, &dc.col[x]);
 	dc.col[x] = ncolor;
+
+	if (x == defaultbg) {
+		dc.col[defaultbg].color.alpha = (unsigned short)(0xffff * alpha);
+		dc.col[defaultbg].pixel &= 0x00FFFFFFUL;
+		dc.col[defaultbg].pixel |= (unsigned long)((unsigned char)(0xff * alpha)) << 24;
+	}
 
 	return 0;
 }
@@ -1160,16 +1183,18 @@ xinit(int cols, int rows)
 		die("can't open display\n");
 	xw.scr = XDefaultScreen(xw.dpy);
 
-	if (!(opt_embed && (parent = strtol(opt_embed, NULL, 0)))) {
-		parent = XRootWindow(xw.dpy, xw.scr);
-		xw.depth = 32;
+	parent = XRootWindow(xw.dpy, xw.scr);
+	if (opt_embed && (parent = strtol(opt_embed, NULL, 0)))
+		; /* parent already set */
+
+	if (XMatchVisualInfo(xw.dpy, xw.scr, 32, TrueColor, &vis)) {
+		xw.vis = vis.visual;
+		xw.depth = vis.depth;
 	} else {
 		XGetWindowAttributes(xw.dpy, parent, &attr);
+		xw.vis = attr.visual;
 		xw.depth = attr.depth;
 	}
-
-	XMatchVisualInfo(xw.dpy, xw.scr, xw.depth, TrueColor, &vis);
-	xw.vis = vis.visual;
 
 	/* font */
 	if (!FcInit())
@@ -1178,7 +1203,9 @@ xinit(int cols, int rows)
 	usedfont = (opt_font == NULL)? font : opt_font;
 	xloadfonts(usedfont, 0);
 
-   /* Backup default alpha value */
+   alpha = 1.0f;
+
+   /* Backup alpha value after reading state (for reset functionality) */
    alpha_def = alpha;
 
 	/* colors */
@@ -1214,14 +1241,18 @@ xinit(int cols, int rows)
 	gcvalues.graphics_exposures = False;
 	xw.buf = XCreatePixmap(xw.dpy, xw.win, win.w, win.h, xw.depth);
 	dc.gc = XCreateGC(xw.dpy, xw.buf, GCGraphicsExposures, &gcvalues);
-	XSetForeground(xw.dpy, dc.gc, dc.col[defaultbg].pixel);
-	XFillRectangle(xw.dpy, xw.buf, dc.gc, 0, 0, win.w, win.h);
-
-	/* font spec buffer */
-	xw.specbuf = xmalloc(cols * sizeof(GlyphFontSpec) * 4);
 
 	/* Xft rendering context */
 	xw.draw = XftDrawCreate(xw.dpy, xw.buf, xw.vis, xw.cmap);
+
+	/* font spec buffer */
+	xw.specbuf = xmalloc(cols * sizeof(GlyphFontSpec) * 4);
+	
+	/* Recreate pixmap buffer with proper alpha - same as reload() does */
+	XFreePixmap(xw.dpy, xw.buf);
+	xw.buf = XCreatePixmap(xw.dpy, xw.win, win.w, win.h, xw.depth);
+	XftDrawChange(xw.draw, xw.buf);
+	xclear(0, 0, win.w, win.h);
 
 	/* input methods */
 	if (!ximopen(xw.dpy)) {
@@ -1262,6 +1293,18 @@ xinit(int cols, int rows)
 	xhints();
 	XMapWindow(xw.dpy, xw.win);
 	XSync(xw.dpy, False);
+	applywindowopacity();
+	
+	/* Set visible mode and force initial redraw */
+	win.mode |= MODE_VISIBLE;
+	redraw();
+	
+	/* Explicitly clear all borders with alpha-aware rendering */
+	xclear(0, 0, borderpx, win.h); /* left border */
+	xclear(win.w - borderpx, 0, win.w, win.h); /* right border */
+	xclear(0, 0, win.w, borderpx); /* top border */
+	xclear(0, win.h - borderpx, win.w, win.h); /* bottom border */
+	xfinishdraw();
 
 	clock_gettime(CLOCK_MONOTONIC, &xsel.tclick1);
 	clock_gettime(CLOCK_MONOTONIC, &xsel.tclick2);
@@ -1868,6 +1911,17 @@ xbell(void)
 }
 
 void
+xreportwinsize(void)
+{
+	char buf[40];
+	int len;
+
+	/* Report window size in pixels: CSI 4 ; height ; width t */
+	len = snprintf(buf, sizeof(buf), "\033[4;%d;%dt", win.h, win.w);
+	ttywrite(buf, len, 0);
+}
+
+void
 focus(XEvent *ev)
 {
 	XFocusChangeEvent *e = &ev->xfocus;
@@ -2210,8 +2264,34 @@ xrdb_load(void)
 }
 
 void
+applywindowopacity(void)
+{
+	char state[16];
+	unsigned long opacity = 0xD9999998UL;
+	FILE *state_file = fopen("/tmp/transparency-state", "r");
+	Atom atom_opacity;
+
+	if (state_file) {
+		if (fgets(state, sizeof(state), state_file)) {
+			state[strcspn(state, "\n")] = 0;
+			if (strcmp(state, "opaque") == 0)
+				opacity = 0xFFFFFFFFUL;
+		}
+		fclose(state_file);
+	}
+
+	atom_opacity = XInternAtom(xw.dpy, "_NET_WM_WINDOW_OPACITY", False);
+	XChangeProperty(xw.dpy, xw.win, atom_opacity,
+			XA_CARDINAL, 32, PropModeReplace,
+			(unsigned char *)&opacity, 1);
+}
+
+void
 reload(int sig)
 {
+	alpha = 1.0f;
+	dc.bg_alpha = (unsigned short)(0xFFFF * alpha);
+
 	xrdb_load();
 
 	/* colors, fonts */
@@ -2223,6 +2303,8 @@ reload(int sig)
 	cresize(win.w, win.h);
 
 	redraw();
+	applywindowopacity();
+	XSync(xw.dpy, False);
 
 	/* triggers re-render if we're visible. */
 	ttywrite("\033[O", 3, 1);
